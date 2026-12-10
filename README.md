@@ -42,10 +42,14 @@ No third-party DASH library is needed — MPD files are standard XML parsed with
 
 ```
 project/
-├── dash_url_extractor.py   # Main script
-├── input.txt               # Your list of MPD URLs (one per line)
-├── all_dash_urls.txt       # Output: all extracted URLs (created on run)
-└── progress.txt            # Run log (created on run)
+├── dash_url_extractor.py         # Main script
+├── sync_netstorage_to_gcs.py     # Helper: rsync MPD files from Akamai NetStorage to GCS
+├── test_sync_netstorage_to_gcs.py # Unit tests for the sync helper
+├── input.txt                     # Your list of MPD URLs (one per line)
+├── all_dash_urls.txt             # Output: all extracted URLs (created on run)
+├── completed.txt                 # Checkpoint: completed MPD URLs for sync helper
+├── staging/                      # Temporary per-MPD download dir (removed per completed MPD)
+└── progress.txt                  # Run log (created on run)
 ```
 
 ---
@@ -164,6 +168,54 @@ Both absolute and relative `BaseURL` values are supported.
 - XML parse errors are caught and logged without crashing the run
 - SSL certificate verification is disabled to handle self-signed or misconfigured CDN certs (same behaviour as the HLS script)
 - MPDs with no recognisable segment addressing fall back to `BaseURL`-only extraction
+
+---
+
+## Syncing from Akamai NetStorage to GCS
+
+Use `sync_netstorage_to_gcs.py` to transfer exact MPD-referenced files directly from Akamai NetStorage to a Google Cloud Storage bucket, one MPD at a time. It loads `parse_mpd()` and `log_progress()` from `dash-extract.py` directly, fetches each MPD over HTTPS (with `verify=False`, matching `dash-extract.py`), strips the scheme, domain, query string, and fragment so paths map 1:1 under `/<cp-code>/`, downloads the deduplicated file list via Secure Rsync (`--files-from`), and uploads staged files via `gcloud storage rsync --recursive`.
+
+### Additional Prerequisites
+
+- `rsync` and SSH private key access to your Akamai NetStorage `sshacs` account
+- Authenticated Google Cloud CLI (`gcloud`) with write access to the destination bucket
+
+### Example
+
+```bash
+python3 sync_netstorage_to_gcs.py \
+  --netstorage-host <prefix>.rsync.upload.akamai.com \
+  --cp-code <cp-code> \
+  --ssh-key /path/to/netstorage_key \
+  --gcs-dest gs://<bucket>/<prefix>
+```
+
+### Options
+
+| Flag | Required | Default | Description |
+|------|----------|---------|-------------|
+| `--netstorage-host` | Yes | — | Akamai NetStorage Secure Rsync upload hostname |
+| `--cp-code` | Yes | — | NetStorage CP code root directory |
+| `--ssh-key` | Yes | — | Path to SSH private key for the `sshacs` account |
+| `--gcs-dest` | Yes | — | Destination GCS URI (`gs://<bucket>` or `gs://<bucket>/<prefix>`) |
+| `--input` | No | `input.txt` | File containing one MPD URL per line |
+| `--staging-dir` | No | `staging` | Local directory for per-MPD staging |
+| `--completed` | No | `completed.txt` | Checkpoint file listing completed MPD URLs skipped on rerun |
+| `--dry-run` | No | `false` | Passes `--dry-run` to both `rsync` and `gcloud storage rsync` without writing checkpoints |
+
+### Behavior Notes
+
+- Each MPD stages under `<staging-dir>/<sha256[:16]>/data/` with its `files.txt` stored alongside `data/` (never uploaded to GCS), allowing interrupted `rsync --partial` downloads to resume on rerun.
+- Compression (`-z`) is omitted for `rsync` because DASH media segments are already compressed.
+- `gcloud storage rsync` runs without `--delete-unmatched-destination-objects` so batched streams do not delete previously uploaded objects in the bucket.
+- After a successful upload, the MPD URL is appended to `completed.txt` and its staging subdirectory is deleted. If an MPD fails, its staging directory is kept for retry, processing continues with remaining URLs, and the script exits with code `1`.
+- Non-file URLs and paths containing `..` segments are rejected.
+
+### Running Tests
+
+```bash
+python3 -m unittest -v test_sync_netstorage_to_gcs.py
+```
 
 ---
 
